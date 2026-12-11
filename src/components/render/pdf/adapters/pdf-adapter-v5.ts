@@ -30,6 +30,50 @@ import { getPdfV5WorkerUrl } from './pdf-worker-v5';
 import { log, getAppContext } from '@/utils';
 const webPrefix = getAppContext() + '/preview';
 
+/**
+ * 兼容型 CMap 读取器
+ *
+ * PDF.js v5 内置的 DOMCMapReaderFactory 通过 fetchData() 读取 bcmap，其中使用了
+ * `Response.prototype.bytes()`（Chrome 127+ 才支持）。在 Chrome < 127 的内嵌
+ * WebView（如钉钉 Android 客户端，内核多为 Chrome 100 左右）中该方法不存在，
+ * fetchData 会直接抛 TypeError，导致 CMap 加载失败。
+ *
+ * CMap 加载失败的后果：未嵌入的中文字体（KaiTi / SimSun / SimHei + GBK-EUC-H）
+ * 无法把字节码映射成 Unicode，PDF.js 只打印一条 warn，随后字符变成空字符串，
+ * 表现为图形、二维码、虚线框正常但文字整体消失。
+ *
+ * 这里改为使用兼容性更好的 `arrayBuffer()`，行为与内置实现一致，
+ * 从而保证旧内核 WebView 也能正常加载 CMap。
+ */
+class CompatCMapReaderFactory {
+  private baseUrl: string;
+  private isCompressed: boolean;
+
+  constructor({
+    baseUrl = null,
+    isCompressed = true,
+  }: {
+    baseUrl?: string | null;
+    isCompressed?: boolean;
+  }) {
+    this.baseUrl = baseUrl || '';
+    this.isCompressed = isCompressed;
+  }
+
+  async fetch({ name }: { name: string }) {
+    if (!this.baseUrl) {
+      throw new Error('cMapUrl 未配置');
+    }
+    const url = this.baseUrl + name + (this.isCompressed ? '.bcmap' : '');
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Unable to load CMap at: ${url} (HTTP ${res.status})`);
+    }
+    const cMapData = new Uint8Array(await res.arrayBuffer());
+    return { cMapData, isCompressed: this.isCompressed };
+  }
+}
+
 // 动态加载的 PDF.js v5 模块类型
 interface PdfV5Module {
   GlobalWorkerOptions: {
@@ -155,10 +199,24 @@ export class PdfAdapterV5 implements IPdfAdapter {
     }
 
     // 自动注入 CMap 配置，用于中日韩等非嵌入字体字符映射
+    // 同时关闭系统字体替换 + FontFace API 注册：
+    // 部分 PDF（如铁路电子客票、电子发票）只声明字体名（SimSun/KaiTi/SimHei 等）
+    // 而不内嵌字体文件，PDF.js 默认会通过 src: local("SimSun") 加载系统字体，
+    // 设备上没装该字体时（安卓手机、钉钉内嵌 WebView 等）FontFace 加载失败，
+    // 这些字体对应的文字会被整体丢弃，表现为只剩图形、二维码而文字全部消失。
+    //
+    // useSystemFonts: false  → worker 不调 getFontSubstitution，字体 fallback 走
+    //                          fallbackToSystemFont（missingFile=true）
+    // disableFontFace: true  → display 层 canvas fillText 直接走 CSS 字体族 fallback，
+    //                          浏览器自动用系统中文字体（安卓 Noto Sans CJK 等）
     const loadOptions = {
       ...options,
       cMapUrl: `${webPrefix}/vendor/pdfjs-v5/cmaps/`,
       cMapPacked: true,
+      useSystemFonts: false,
+      disableFontFace: true,
+      // 使用兼容型 CMap 读取器，规避旧内核 WebView 不支持 Response.bytes() 的问题
+      CMapReaderFactory: CompatCMapReaderFactory,
     };
 
     return this._pdfjsLib.getDocument(loadOptions);
